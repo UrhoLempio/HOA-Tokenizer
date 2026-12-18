@@ -155,14 +155,21 @@ def kmeans(samples, num_clusters: int, num_iters: int = 10):
     dim, dtype = samples.shape[-1], samples.dtype
 
     means = sample_vectors(samples, num_clusters)
+    sample_norms = samples.square().sum(dim=-1, keepdim=True)
 
     for _ in range(num_iters):
-        diffs = rearrange(samples, "n d -> n () d") - rearrange(
-            means, "c d -> () c d"
+        mean_norms = means.square().sum(dim=-1).unsqueeze(0)
+        buckets = torch.empty(
+            samples.shape[0], dtype=torch.long, device=samples.device
         )
-        dists = -(diffs ** 2).sum(dim=-1)
+        for start in range(0, samples.shape[0], 1024):
+            end = min(start + 1024, samples.shape[0])
+            distances = samples[start:end] @ means.t()
+            distances.mul_(-2)
+            distances.add_(sample_norms[start:end])
+            distances.add_(mean_norms)
+            buckets[start:end] = distances.argmin(dim=-1)
 
-        buckets = dists.max(dim=-1).indices
         bins = torch.bincount(buckets, minlength=num_clusters)
         zero_mask = bins == 0
         bins_min_clamped = bins.masked_fill(zero_mask, 1)
