@@ -1,6 +1,7 @@
 import argparse
 import json
 import os
+from itertools import repeat
 from pathlib import Path
 import psutil
 import time
@@ -13,7 +14,12 @@ from discriminator import DACDiscriminator, MultiPeriodDiscriminator, MultiResol
 from loss import MelSpecReconstructionLoss, GeneratorLoss, DiscriminatorLoss, FeatureMatchingLoss, DACGANLoss
 import auraloss
 from angular_error import angular_error
-from dataloader import get_dataloaders, set_audio_loader, set_target_channels
+from dataloader import (
+    get_dataloaders,
+    num_samples as DEFAULT_NUM_SAMPLES,
+    set_audio_loader,
+    set_target_channels,
+)
 from SpatialConsistency import SpatialConsistency, estimate_direction_of_arrival
 from torch.utils.tensorboard import SummaryWriter
 from torch.amp import autocast, GradScaler
@@ -288,6 +294,32 @@ def main(config):
     if debug_max_steps is not None:
         max_steps = config_int({"training": {"max_steps": debug_max_steps}}, "training", "max_steps", max_steps)
     debug_timing = os.environ.get("DEBUG_TIMING", "0").lower() in {"1", "true", "yes"}
+    benchmark_mode = os.environ.get("DATA_BENCHMARK", "").strip().lower()
+    if benchmark_mode not in {"", "real", "synthetic"}:
+        raise ValueError("DATA_BENCHMARK must be 'real', 'synthetic', or unset.")
+    benchmark_steps = 0
+    benchmark_warmup_steps = 0
+    if benchmark_mode:
+        try:
+            benchmark_steps = int(os.environ.get("DATA_BENCHMARK_STEPS", "100"))
+            benchmark_warmup_steps = int(
+                os.environ.get("DATA_BENCHMARK_WARMUP_STEPS", "20")
+            )
+        except ValueError as error:
+            raise ValueError(
+                "DATA_BENCHMARK_STEPS and DATA_BENCHMARK_WARMUP_STEPS must be integers."
+            ) from error
+        if benchmark_steps <= 0 or benchmark_warmup_steps < 0:
+            raise ValueError(
+                "DATA_BENCHMARK_STEPS must be positive and "
+                "DATA_BENCHMARK_WARMUP_STEPS cannot be negative."
+            )
+        if debug_timing:
+            raise ValueError(
+                "Set DEBUG_TIMING=0 or unset it for DATA_BENCHMARK; "
+                "debug timing synchronizes CUDA and distorts throughput."
+            )
+        max_steps = benchmark_warmup_steps + benchmark_steps
     pretrain_mel_steps = config_int(config, "training", "pretrain_mel_steps", 0)
     mel_loss_coeff = config_float(config, "training", "mel_loss_coeff", 45.0)
     mrd_loss_coeff = config_float(config, "training", "mrd_loss_coeff", 1.0)
@@ -327,16 +359,20 @@ def main(config):
         path.mkdir(parents=True, exist_ok=True)
 
     # Get dataloaders
-    train_loader, val_loader = get_dataloaders(
-        train_dir,
-        val_dir,
-        train_batch_size=train_batch_size,
-        train_num_workers=train_num_workers,
-        val_batch_size=val_batch_size,
-        val_num_workers=val_num_workers,
-        pin_memory=pin_memory,
-        target_channels=in_channels,
-    )
+    if benchmark_mode == "synthetic":
+        train_loader = None
+        val_loader = None
+    else:
+        train_loader, val_loader = get_dataloaders(
+            train_dir,
+            val_dir,
+            train_batch_size=train_batch_size,
+            train_num_workers=train_num_workers,
+            val_batch_size=val_batch_size,
+            val_num_workers=val_num_workers,
+            pin_memory=pin_memory,
+            target_channels=in_channels,
+        )
 
     # Model
     model = HOA_WavTokenizer(in_channels=in_channels).to(device)
@@ -386,11 +422,16 @@ def main(config):
 
     # Checkpoint loading
     resume_path = None
-    for candidate in sorted(checkpoint_dir.glob("checkpoint_*.pt"), key=lambda p: p.stat().st_mtime, reverse=True):
-        if candidate.name.startswith("checkpoint_best"):
-            continue
-        resume_path = candidate
-        break
+    if not benchmark_mode:
+        for candidate in sorted(
+            checkpoint_dir.glob("checkpoint_*.pt"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        ):
+            if candidate.name.startswith("checkpoint_best"):
+                continue
+            resume_path = candidate
+            break
     best_val_loss = float("inf")
 
     if resume_path is not None and resume_path.exists():
@@ -451,7 +492,8 @@ def main(config):
         global_step = 0
 
     # Initialize TensorBoard writer
-    if rank == 0:
+    writer = None
+    if rank == 0 and not benchmark_mode:
         writer = SummaryWriter(
             log_dir=str(logs_dir / "tensorboard"),
             purge_step=global_step if resume_path is not None else None,
@@ -462,7 +504,7 @@ def main(config):
         print("Starting training...")
     #############################
 
-    if USE_TQDM:
+    if USE_TQDM and not benchmark_mode:
         pbar = tqdm(total=max_steps, initial=global_step)
     else:
         pbar = None
@@ -482,6 +524,8 @@ def main(config):
         timing_file.write(f"{global_step},{stage},{elapsed:.9f}\n")
         timing_file.flush()
 
+    benchmark_start = None
+
     class TimedDataIterator:
         def __init__(self, iterable):
             self.iterable = iter(iterable)
@@ -490,12 +534,48 @@ def main(config):
             return self
 
         def __next__(self):
+            nonlocal benchmark_start
+            if (
+                benchmark_mode
+                and global_step == benchmark_warmup_steps
+                and benchmark_start is None
+            ):
+                torch.cuda.synchronize(device)
+                dist.barrier()
+                benchmark_start = time.perf_counter()
             data_start = time.perf_counter()
             batch = next(self.iterable)
             record_timing("data_loading", data_start)
             return batch
 
-    data_iter = TimedDataIterator(train_loader)
+    if benchmark_mode == "synthetic":
+        synthetic_audio = torch.randn(
+            train_batch_size,
+            in_channels,
+            DEFAULT_NUM_SAMPLES,
+            dtype=torch.float32,
+            device=device,
+        )
+        source_iterable = repeat({"audio": synthetic_audio})
+        if rank == 0:
+            print(
+                "Synthetic input benchmark: "
+                f"batch_shape={tuple(synthetic_audio.shape)}, "
+                f"warmup_steps={benchmark_warmup_steps}, "
+                f"measured_steps={benchmark_steps}",
+                flush=True,
+            )
+    else:
+        source_iterable = train_loader
+        if benchmark_mode == "real" and rank == 0:
+            print(
+                "Real input benchmark: "
+                f"warmup_steps={benchmark_warmup_steps}, "
+                f"measured_steps={benchmark_steps}",
+                flush=True,
+            )
+
+    data_iter = TimedDataIterator(source_iterable)
     batch_shape_reported = False
 
     while global_step < max_steps:
@@ -760,7 +840,11 @@ def main(config):
             # VALIDATION
             # ==================================================
 
-            if global_step != 0 and global_step % val_every == 0:                
+            if (
+                not benchmark_mode
+                and global_step != 0
+                and global_step % val_every == 0
+            ):
                             val_loss, mrstft_loss, angular_error, val_sample, val_reference_fname = validate(model, val_loader, mel_loss_fn, mrstft_loss_fn, bandwidth, device)
                             if rank == 0:
                                 writer.add_scalar("loss/validation/mel", val_loss, global_step)
@@ -813,7 +897,7 @@ def main(config):
             # LOGGING & CHECKPOINTS
             # ==================================================
 
-            if rank == 0 and global_step % 10 == 0:
+            if not benchmark_mode and rank == 0 and global_step % 10 == 0:
                 print(
                     f"[{global_step}] "
                     f"Gen: {loss_gen.item():.4f} | "
@@ -835,7 +919,12 @@ def main(config):
                 writer.add_scalar("loss/feature_matching/mpd", loss_fm_mp.item(), global_step)
                 writer.add_scalar("loss/feature_matching/mrd", loss_fm_mrd.item(), global_step)
                             
-            if rank == 0 and spatial_loss_coeff != 0.0 and (spatial_loss_every <= 1 or global_step % spatial_loss_every == 0):
+            if (
+                not benchmark_mode
+                and rank == 0
+                and spatial_loss_coeff != 0.0
+                and (spatial_loss_every <= 1 or global_step % spatial_loss_every == 0)
+            ):
                 writer.add_scalar("loss/spatial", spatial_loss.item(), global_step)
                 writer.add_scalar("debug/mask_ratio", mask_ratio.item(), global_step)
                 writer.add_scalar("loss/weighted/mel", (mel_loss_coeff * mel_loss).item(), global_step)
@@ -844,9 +933,9 @@ def main(config):
 
 
 
-            if rank == 0 and global_step % 200 == 0:    
+            if not benchmark_mode and rank == 0 and global_step % 200 == 0:
                 writer.flush()
-            if rank == 0 and global_step % 100 == 0:
+            if not benchmark_mode and rank == 0 and global_step % 100 == 0:
                 for q in range(codes.shape[0]):
                     active_codes = torch.unique(codes[q]).numel()
                 
@@ -869,7 +958,12 @@ def main(config):
                     )
 
             
-            if rank == 0 and global_step != 0 and global_step % save_every == 0:
+            if (
+                not benchmark_mode
+                and rank == 0
+                and global_step != 0
+                and global_step % save_every == 0
+            ):
                 checkpoint = {
                     "model": model.module.state_dict(),
                     "disc_mpd": disc_mpd.module.state_dict(),
@@ -898,14 +992,24 @@ def main(config):
 
                 print(f"✅ Saved checkpoint at step {global_step}", flush=True)
 
-            if rank == 0 and global_step != 0 and global_step % sample_every == 0:
+            if (
+                not benchmark_mode
+                and rank == 0
+                and global_step != 0
+                and global_step % sample_every == 0
+            ):
                 torchaudio.save(
                     str(samples_dir / f"sample_{global_step}.wav"),
                     audio_hat[0].detach().cpu(),
                     24000,
                 )
 
-            if rank == 0 and global_step != 0 and global_step % 100 == 0:
+            if (
+                not benchmark_mode
+                and rank == 0
+                and global_step != 0
+                and global_step % 100 == 0
+            ):
                 total = 0
                 parent = psutil.Process()
 
@@ -922,7 +1026,7 @@ def main(config):
             # ==================================================
             # PROGRESS BAR UPDATE
             # ==================================================
-            if USE_TQDM:
+            if pbar is not None:
                 pbar.update(1)
                 if rank == 0 and global_step % 100 == 0:
                     pbar.set_description(
@@ -933,10 +1037,40 @@ def main(config):
                             if rank == 0:
                                 print(f"Reached max steps {max_steps}. Exiting training loop.", flush=True)
                             break
+    if benchmark_mode:
+        if benchmark_start is None:
+            raise RuntimeError("Benchmark timer did not start.")
+        torch.cuda.synchronize(device)
+        elapsed = time.perf_counter() - benchmark_start
+        elapsed_tensor = torch.tensor(elapsed, device=device, dtype=torch.float64)
+        dist.all_reduce(elapsed_tensor, op=dist.ReduceOp.MAX)
+        elapsed = elapsed_tensor.item()
+        global_batch_size = train_batch_size * world_size
+        measured_samples = benchmark_steps * global_batch_size
+        samples_per_second = measured_samples / elapsed
+        audio_seconds_per_second = (
+            measured_samples * DEFAULT_NUM_SAMPLES / 24000 / elapsed
+        )
+        if rank == 0:
+            print(
+                "BENCHMARK_RESULT "
+                f"mode={benchmark_mode} "
+                f"warmup_steps={benchmark_warmup_steps} "
+                f"measured_steps={benchmark_steps} "
+                f"world_size={world_size} "
+                f"local_batch={train_batch_size} "
+                f"global_batch={global_batch_size} "
+                f"seconds={elapsed:.3f} "
+                f"steps_per_second={benchmark_steps / elapsed:.4f} "
+                f"samples_per_second={samples_per_second:.2f} "
+                f"audio_seconds_per_second={audio_seconds_per_second:.2f}",
+                flush=True,
+            )
     if timing_file is not None:
         timing_file.close()
     if rank == 0:
-        writer.close()
+        if writer is not None:
+            writer.close()
         print("Training completed successfully!")
     dist.destroy_process_group()
 

@@ -159,6 +159,88 @@ def plot_rows(rows, output_path):
     return True
 
 
+def plot_readable_rows(rows, output_path):
+    try:
+        import matplotlib.pyplot as plt
+    except ImportError:
+        print("Matplotlib not installed; skipping readable PNG plot.", file=sys.stderr)
+        return False
+
+    by_step_stage = defaultdict(list)
+    full_step_by_rank = defaultdict(list)
+    for row in rows:
+        if row["step"] == 0:
+            continue
+        if row["stage"] == "full_step":
+            full_step_by_rank[row["rank"]].append((row["step"], row["seconds"]))
+        else:
+            by_step_stage[(row["stage"], row["step"])].append(row["seconds"])
+
+    stages = sorted({stage for stage, _ in by_step_stage})
+    if not stages and not full_step_by_rank:
+        raise ValueError("No non-startup stage or full_step timings to plot.")
+
+    stage_rows = max(1, math.ceil(len(stages) / 2))
+    figure = plt.figure(figsize=(16, 2.8 * stage_rows + 3.8), constrained_layout=True)
+    grid = figure.add_gridspec(
+        stage_rows + 1,
+        2,
+        height_ratios=[1] * stage_rows + [1.2],
+        hspace=0.2,
+        wspace=0.16,
+    )
+
+    for index, stage in enumerate(stages):
+        axis = figure.add_subplot(grid[index // 2, index % 2])
+        points = sorted(
+            (step, values)
+            for (point_stage, step), values in by_step_stage.items()
+            if point_stage == stage
+        )
+        steps = [step for step, _ in points]
+        medians = [statistics.median(values) for _, values in points]
+        lows = [percentile(values, 0.10) for _, values in points]
+        highs = [percentile(values, 0.90) for _, values in points]
+        axis.plot(steps, medians, linewidth=1.1, color="tab:blue")
+        axis.fill_between(steps, lows, highs, alpha=0.2, color="tab:blue", label="10th–90th percentile across ranks")
+        axis.set_title(stage.replace("_", " "))
+        axis.set_ylabel("Seconds")
+        axis.set_ylim(bottom=0)
+        axis.grid(True, alpha=0.25)
+        if index == 0:
+            axis.legend(loc="upper right", fontsize="small")
+
+    full_axis = figure.add_subplot(grid[stage_rows, :])
+    by_step = defaultdict(list)
+    for rank, points in full_step_by_rank.items():
+        points.sort()
+        steps = [step for step, _ in points]
+        values = [seconds for _, seconds in points]
+        for step, seconds in points:
+            by_step[step].append(seconds)
+        full_axis.plot(steps, values, color="gray", alpha=0.22, linewidth=0.7)
+
+    steps = sorted(by_step)
+    medians = [statistics.median(by_step[step]) for step in steps]
+    lows = [percentile(by_step[step], 0.10) for step in steps]
+    highs = [percentile(by_step[step], 0.90) for step in steps]
+    full_axis.fill_between(
+        steps, lows, highs, color="tab:blue", alpha=0.2, label="10th–90th percentile across ranks"
+    )
+    full_axis.plot(steps, medians, color="black", linewidth=1.4, label="Median across ranks")
+    full_axis.set_title("Full-step timing by rank (individual ranks in gray)")
+    full_axis.set_xlabel("Training step")
+    full_axis.set_ylabel("Seconds")
+    full_axis.set_ylim(bottom=0)
+    full_axis.grid(True, alpha=0.25)
+    full_axis.legend(loc="upper right", fontsize="small")
+
+    figure.suptitle("Training timings (step 0 omitted; stage panels use independent scales)")
+    figure.savefig(output_path, dpi=180, bbox_inches="tight")
+    plt.close(figure)
+    return True
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -209,6 +291,9 @@ def main():
         plot_path = output_dir / "timing_plot.png"
         if plot_rows(rows, plot_path):
             print(f"Plot: {plot_path}")
+        readable_plot_path = output_dir / "timing_plot_readable.png"
+        if plot_readable_rows(rows, readable_plot_path):
+            print(f"Readable plot: {readable_plot_path}")
 
 
 if __name__ == "__main__":
